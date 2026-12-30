@@ -12,21 +12,19 @@
 #include <string>
 #include <cstdint>
 #include <fstream>
+#include <sstream>
 #include <unistd.h>
 #include <sys/socket.h>
 #include <cstdint>
 #include <cstdio>
+#include "helper.h"
 using namespace std;
 
 // ---- Constants ----
-const int32_t MAX_VARS_PER_FRAME = 16;
-const int32_t MAX_STACK_DEPTH = 64;
 const int32_t MAX_FUNCS = 128;
 const int32_t MAX_TOKENS = MAX_VARS_PER_FRAME + 2; // kW + func_name + upto 16 params/args
 const int32_t MAX_PATCHES = MAX_FUNCS * 4;
 const uint64_t MAX_SOURCE_BYTES = 15ULL * 1024 * 1024; // sanity cap on the declared file length
-const int32_t IO_BUFFER_SIZE = 64 * 1024;                  // fixed buffer for streaming to/from disk
-const int32_t SOCKET_TIMEOUT_SEC = 5;                      // TODO: apply as SO_RCVTIMEO so a deadclient can't hang the server forever
 
 // ---- Custom data structures
 
@@ -46,54 +44,53 @@ public:
     // Implement these functions:
     Stack()
     { // initialize the stack
-        top = NULL;
+        top = nullptr;
         count = 0;
     }
+    // delete remaining nodes
     ~Stack()
     {
-        // free every node that is still in the stack
-        while (top != NULL)
+        while (!isEmpty())
         {
-            Node* temp = top;
-            top = top->next;
-            delete temp;
+            pop();
         }
     }
     void push(const T& val)
     {
+
         // pushes the value on the stack if max limit is not reached yet.
         if (count >= MAX_STACK_DEPTH)
         {
             return;
         }
-        Node* newNode = new Node;
-        newNode->data = val;
-        newNode->next = top;
-        top = newNode;
+        Node* new_node = new Node;
+        new_node->data = val;
+        new_node->next = top;
+        top = new_node;
         count++;
     }
     T pop()
     {
         // pop the top value on the stack
-        if (top == NULL)
+        if (isEmpty())
         {
             return T();
         }
-        Node* temp = top;
-        T value = temp->data;
-        top = top->next;
-        delete temp;
+        Node* old_top = top;
+        T top_value = old_top->data;
+        top = old_top->next;
+        delete old_top;
         count--;
-        return value;
+        return top_value;
     }
     T& peek()
     {
-        // returns the top value on the stack (check isEmpty() before calling)
+        // returns the top value on the stack
         return top->data;
     }
     bool isEmpty()
     {
-        return top == NULL;
+        return top == nullptr;
     }
     int32_t depth()
     {
@@ -103,15 +100,19 @@ public:
     {
         // copies every frame, top to bottom in the array given as a parameter
         // this is what buildSnapshot() call, returns count written
-        int32_t done = 0;
+        int32_t written = 0;
         Node* current = top;
-        while (current != NULL && done < maxLen)
+        while (current != nullptr)
         {
-            out[done] = current->data;
-            done++;
+            if (written == maxLen)
+            {
+                return written;
+            }
+            out[written] = current->data;
+            written++;
             current = current->next;
         }
-        return done;
+        return written;
     }
 };
 
@@ -126,45 +127,34 @@ struct TimelineNode
 };
 class Timeline
 {
-    TimelineNode* head;
-    TimelineNode* tail;
+    TimelineNode* head, * tail;
     int32_t stepCount;
 
 public:
     // Implement these functions
     Timeline()
     {
-        head = NULL;
-        tail = NULL;
+        head = nullptr;
+        tail = nullptr;
         stepCount = 0;
     }
-    ~Timeline()
-    {
-        TimelineNode* temp = head;
-        while (temp != NULL)
-        {
-            TimelineNode* nyanode = temp->next;
-            delete temp->data;
-            delete temp;
-            temp = nyanode;
-        }
-    }
+    ~Timeline();
     void record(Snapshot* s)
     {
-        // add record in the timeline (always at the end)
-        TimelineNode* nyanode = new TimelineNode;
-        nyanode->data = s;
-        nyanode->next = NULL;
-        nyanode->prev = tail;
-        if (tail == NULL)
+        // add record in the timeline
+        TimelineNode* new_node = new TimelineNode;
+        new_node->data = s;
+        new_node->next = nullptr;
+        new_node->prev = tail;
+        if (tail == nullptr)
         {
-            head = nyanode; // first node
+            head = new_node;
         }
         else
         {
-            tail->next = nyanode;
+            tail->next = new_node;
         }
-        tail = nyanode;
+        tail = new_node;
         stepCount++;
     }
     TimelineNode* begin()
@@ -177,228 +167,172 @@ public:
     }
 };
 
-// Core structs
-struct Variable
+// free all snapshots and nodes
+Timeline::~Timeline()
 {
-    string name;
-    int32_t value;
-};
-struct Frame
+    TimelineNode* current = head;
+    while (current != nullptr)
+    {
+        TimelineNode* next_node = current->next;
+        delete current->data;
+        delete current;
+        current = next_node;
+    }
+}
+void writeHeader(FILE* f, const TTDBHeader& h)
 {
-    string func_name;
-    int32_t argc;
-    Variable argv[MAX_VARS_PER_FRAME];
-    int32_t returnLine;
-    Variable locals[MAX_VARS_PER_FRAME];
-    int32_t localCount;
-};
-struct Snapshot
-{
-    Frame callStack[MAX_STACK_DEPTH];
-    int32_t stackDepth;
-};
-struct TTDBHeader
-{
-    char magic[4]; // "TTDB"
-    int32_t version;
-    int32_t stepCount;
-    int64_t indexOffset;
-};
-void writeHeader(FILE *f, const TTDBHeader &h)
-{
-    fwrite(h.magic, sizeof(char), 4, f);
-    fwrite(&h.version, sizeof(int32_t) , 1, f);
-    fwrite(&h.stepCount, sizeof(int32_t), 1, f);
-    fwrite(&h.indexOffset, sizeof(int64_t), 1, f);
+    fwrite(h.magic, 1, 4, f);
+    fwrite(&h.version, sizeof(int32_t), 1, f);
 
     // placeholder for other two data members
+    fwrite(&h.stepCount, sizeof(int32_t), 1, f);
+    fwrite(&h.indexOffset, sizeof(int64_t), 1, f);
 }
-
-// resolve.bin - bookkeeping
-struct FuncEntry
-{
-    string funcName;
-    int64_t byteOffsetInResolveBin; // where this function's FUNC header record sits
-};
-struct PendingPatch
-{
-    int64_t byteOffsetOfOffsetField; // where in resolve.bin to seek back and overwrite
-    string targetFuncName;
-};
-
-
 
 // PASS 0x0: READING source.bin + VALIDITY CHECK
-bool noneed(char c)                                //helper
-{
-    return c == ' ' || c == '\t' || c == '\n' || c == '\r';
-}
-
 bool readSourceLine(ifstream& in, string& out)
 {
     // reads the next nonblank line
-    string line;
-	while (getline(in, line))                   //checks for empty lines and comments, and ignores leading / trailing space
+    while (getline(in, out))
     {
-        int32_t start = 0;
-        int32_t end = (int32_t)line.size();
-        while (start < end && noneed(line[start]))
+        // remove \r from windows files
+        if (!out.empty() && out.back() == '\r')
         {
-            start++;
+            out.pop_back();
         }
-        while (end > start && noneed(line[end - 1]))
+        stringstream line_stream(out);
+        string word;
+        if (line_stream >> word)
         {
-            end--;
+            // skip comment lines
+            if (word.substr(0, 2) != "//")
+            {
+                return true;
+            }
         }
-
-        if (start == end)
-        {
-            continue; 
-        }
-        if (end - start >= 2 && line[start] == '/' && line[start + 1] == '/')
-        {
-            continue; 
-        }
-
-        out = line.substr(start, end - start);
-        return true;
     }
-    return false; // no more lines
+    return false;
 }
 string firstWord(const string& line)
-{  // returns first word from the input string
-    
-    int32_t i = 0;
-    int32_t n = (int32_t)line.size();
-    while (i < n && noneed(line[i]))   i++;
-  
-    int32_t start = i;
-    while (i < n && !noneed(line[i]))  i++;
-    
-    return line.substr(start, i - start);
+{
+    // returns first word from the input string
+    stringstream line_stream(line);
+    string word;
+    line_stream >> word;
+    return word;
 }
 string secondWord(const string& line)
 {
     // returns the second word
-    int32_t i = 0;
-    int32_t n = (int32_t)line.size();
-    
-    while (i < n && noneed(line[i]))    i++;
-    
-    while (i < n && !noneed(line[i]))
-    {
-        i++;
-    }
-    // skip spaces, then read the second word
-    while (i < n && noneed(line[i]))   i++;
-    int32_t start = i;
-    while (i < n && !noneed(line[i]))  i++;
-
-
-    return line.substr(start, i - start);
+    stringstream line_stream(line);
+    string first;
+    string second;
+    line_stream >> first;
+    line_stream >> second;
+    return second;
 }
-bool isKeyword(const string& word)
-{
-    return word == "func" || word == "func_end" || word == "call" || word == "set" || word == "add" || word == "sub" || word == "mul" || word == "div";
-}
-
-
-
-
 bool validateProgram(const char* sourcePath)
 {
-    // for each func defined there should be exactly one func_end and no nested funcs allowed -
-    ifstream in(sourcePath);
-    if (!in)
+    // for each func defined there should be exactly one func_end and no nested funcs allowed - 
+    ifstream source_file(sourcePath);
+    if (!source_file.is_open())
     {
-        setError("cannot open source file");
+        cout << "Error: could not open " << sourcePath << endl;
         return false;
     }
 
-    bool insideFunc = false; 
-    string currentFunc;
+    // holds the open func, popped at func_end
+    Stack<string> func_stack;
     string line;
-
-    while (readSourceLine(in, line))
+    while (readSourceLine(source_file, line))
     {
-        string word = firstWord(line);
-
-        if (!isKeyword(word))
+        string keyword = firstWord(line);
+        if (keyword == "func")
         {
-            setError("unknown instruction: " + line);
-            return false;
+            string func_name = secondWord(line);
+            if (func_name.empty())
+            {
+                cout << "Error: func has no name" << endl;
+                return false;
+            }
+            // a func is already open, so this is nested
+            if (!func_stack.isEmpty())
+            {
+                cout << "Error: func " << func_name << " is inside func " << func_stack.peek() << endl;
+                return false;
+            }
+            func_stack.push(func_name);
         }
-
-        if (word == "func")
+        else if (keyword == "func_end")
         {
-            string name = secondWord(line);
-            if (name == "")
+            if (func_stack.isEmpty())
             {
-                setError("func has no name");
+                cout << "Error: func_end without a func" << endl;
                 return false;
             }
-            if (insideFunc)
-            {
-                setError("function " + name + " is written inside function " + currentFunc);
-                return false;
-            }
-            insideFunc = true;
-            currentFunc = name;
+            func_stack.pop();
         }
-        else if (word == "func_end")
+        else
         {
-            if (!insideFunc)
+            if (func_stack.isEmpty())
             {
-                setError("func_end without a func");
+                cout << "Error: instruction outside a function: " << line << endl;
                 return false;
             }
-            insideFunc = false;
         }
     }
 
-    if (insideFunc)
+    if (!func_stack.isEmpty())
     {
-        setError("function " + currentFunc + " has no func_end");
+        cout << "Error: func " << func_stack.peek() << " has no func_end" << endl;
         return false;
     }
     return true;
 }
-
-
-
 
 // PASS 0x1: RESOLVE() -> resolve.bin
 int64_t writeResolveRecord(FILE* f, int64_t offsetField, const string& text)
 {
     // writes one [offset(8B)][size(4B)][string] record at the current file position
     // returns this record's own starting byte position
-    int64_t startPosition = ftell(f);
-    int32_t size = (int32_t)text.size();
+    int64_t record_start = ftell(f);
+    int32_t string_size = text.size();
     fwrite(&offsetField, sizeof(int64_t), 1, f);
-    fwrite(&size, sizeof(int32_t), 1, f);
-    fwrite(text.c_str(), 1, size, f);
-    return startPosition;
+    fwrite(&string_size, sizeof(int32_t), 1, f);
+    fwrite(text.c_str(), 1, string_size, f);
+    return record_start;
 }
 int64_t readResolveRecord(FILE* f, string& outText)
 {
     // reads one record at the current position and advances past it, returns the offset field - the raw line text comes back untouched in outText.
-    // returns -1 if there is no record left (end of file)
-    int64_t offsetField;
-    int32_t size;
-    if (fread(&offsetField, sizeof(int64_t), 1, f) != 1)
+    int64_t offset_field = 0;
+    int32_t string_size = 0;
+    if (fread(&offset_field, sizeof(int64_t), 1, f) != 1)
     {
         return -1;
     }
-    if (fread(&size, sizeof(int32_t), 1, f) != 1)
+    if (fread(&string_size, sizeof(int32_t), 1, f) != 1)
     {
         return -1;
     }
-    char* buffer = new char[size + 1];
-    fread(buffer, 1, size, f);
-    buffer[size] = '\0';
-    outText = buffer;
-    delete[] buffer;
-    return offsetField;
+    outText.resize(string_size);
+    if (fread(&outText[0], 1, string_size, f) != (size_t)string_size)
+    {
+        return -1;
+    }
+    return offset_field;
+}
+// returns func offset, -1 if not found
+int64_t find_function(FuncEntry func_array[], int32_t func_count, const string& func_name)
+{
+    for (int32_t i = 0; i < func_count; i++)
+    {
+        if (func_array[i].funcName == func_name)
+        {
+            return func_array[i].byteOffsetInResolveBin;
+        }
+    }
+    return -1;
 }
 int64_t resolveProgram(const char* sourcePath, const char* resolveBinPath)
 {
@@ -413,121 +347,85 @@ int64_t resolveProgram(const char* sourcePath, const char* resolveBinPath)
     // Once the whole file is written, every CALL's offset field is patched
     // with its target's position. Patching happens after the full write
     // Returns the byte offset of main's FUNC header record.
-    // if there is no main return the error
-    // A call line stores -1 first, and then position of the function.
-
-    ifstream in(sourcePath);
-    if (!in)
+    // if there is no main return the error 
+    ifstream source_file(sourcePath);
+    if (!source_file.is_open())
     {
-        setError("cannot open source file");
+        cout << "Error: could not open " << sourcePath << endl;
         return -1;
     }
-    FILE* out;
-    fopen_s(&out, resolveBinPath, "w+b");
-    if (out == NULL)
+    FILE* resolve_file = fopen(resolveBinPath, "wb");
+    if (resolve_file == nullptr)
     {
-        setError("cannot create resolve.bin");
+        cout << "Error: could not create " << resolveBinPath << endl;
         return -1;
     }
 
     string line;
-    while (readSourceLine(in, line))
+    int64_t offset = 0;
+    while (readSourceLine(source_file, line))
     {
-        string word = firstWord(line);
-        int64_t position = ftell(out);
+        int64_t record_start = writeResolveRecord(resolve_file, offset, line);
+        string keyword = firstWord(line);
+        string func_name = secondWord(line);
 
-        if (word == "func")
+        if (keyword == "func")
         {
-            string name = secondWord(line);
-            for (int32_t i = 0; i < funcCount; i++)
+            if (find_function(funcArray, funcCount, func_name) != -1)
             {
-                if (funcArray[i].funcName == name)  //duplicate function check
-                {
-                    setError("function " + name + " is defined twice");
-                    fclose(out);
-                    return -1;
-                }
-            }
-            if (funcCount >= MAX_FUNCS)
-            {
-                setError("too many functions");
-                fclose(out);
+                cout << "Error: func " << func_name << " is defined twice" << endl;
+                fclose(resolve_file);
                 return -1;
             }
-
-            funcArray[funcCount].funcName = name;
-            funcArray[funcCount].byteOffsetInResolveBin = position;
+            if (funcCount == MAX_FUNCS)
+            {
+                cout << "Error: too many functions" << endl;
+                fclose(resolve_file);
+                return -1;
+            }
+            funcArray[funcCount].funcName = func_name;
+            funcArray[funcCount].byteOffsetInResolveBin = record_start;
             funcCount++;
-            writeResolveRecord(out, position, line);
         }
-        else if (word == "call")
+        else if (keyword == "call")
         {
-            string target = secondWord(line);
-            if (target == "")
+            if (patchCount == MAX_PATCHES)
             {
-                setError("call has no function name");
-                fclose(out);
+                cout << "Error: too many call instructions" << endl;
+                fclose(resolve_file);
                 return -1;
             }
-            if (patchCount >= MAX_PATCHES)
-            {
-                setError("too many call lines");
-                fclose(out);
-                return -1;
-            }
-
-            patches[patchCount].byteOffsetOfOffsetField = position;
-            patches[patchCount].targetFuncName = target;
+            // target not known yet, patch later
+            patches[patchCount].byteOffsetOfOffsetField = record_start;
+            patches[patchCount].targetFuncName = func_name;
             patchCount++;
-            writeResolveRecord(out, -1, line); 
         }
-        else
-        {
-            writeResolveRecord(out, position, line);
-        }
+        // offset of next record
+        offset = offset + 8 + 4 + line.size();
     }
 
-    for (int32_t p = 0; p < patchCount; p++){
-        int64_t targetOffset = -1;
-        for (int32_t i = 0; i < funcCount; i++){
-            if (funcArray[i].funcName == patches[p].targetFuncName){
-                targetOffset = funcArray[i].byteOffsetInResolveBin;
-            }
-        }
-    
-        if (targetOffset == -1){
-            setError("call to undefined function " + patches[p].targetFuncName);
-            fclose(out);
+    // write the real offset in each call
+    for (int32_t i = 0; i < patchCount; i++)
+    {
+        int64_t target_offset = find_function(funcArray, funcCount, patches[i].targetFuncName);
+        if (target_offset == -1)
+        {
+            cout << "Error: call to undefined function " << patches[i].targetFuncName << endl;
+            fclose(resolve_file);
             return -1;
         }
-
-        fseek(out, (int64_t)patches[p].byteOffsetOfOffsetField, SEEK_SET);
-        fwrite(&targetOffset, sizeof(int64_t), 1, out);
-    
+        fseek(resolve_file, patches[i].byteOffsetOfOffsetField, SEEK_SET);
+        fwrite(&target_offset, sizeof(int64_t), 1, resolve_file);
     }
-    fclose(out);
+    fclose(resolve_file);
 
-    for (int32_t i = 0; i < funcCount; i++){
-        if (funcArray[i].funcName == "main"){
-            return funcArray[i].byteOffsetInResolveBin;
-        }
+    int64_t main_offset = find_function(funcArray, funcCount, "main");
+    if (main_offset == -1)
+    {
+        cout << "Error: main function not found" << endl;
     }
-    setError("No main function, nalle");
-    return -1;
+    return main_offset;
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 // PASS 0x2: EXECUTION (tokenization happens here)
 enum TokenType
@@ -547,82 +445,41 @@ int32_t tokenizeLine(const string& line, Token tokens[], int32_t maxTokens)
     // instruction set = [func, func_end, call, set, add, sub, mul and div]
     // next word is identifier like name of a function, variable name
     // after identifier all are the params/arg, space separated
-    // returns how many tokens were found, or -1 if the line has too many words
-    int32_t count = 0;
-    int32_t i = 0;
-    int32_t n = (int32_t)line.size();
-
-    while (i < n)
+    stringstream line_stream(line);
+    string word;
+    int32_t token_count = 0;
+    while (line_stream >> word)
     {
-        // skip spaces
-        while (i < n && isSpace(line[i]))
-        {
-            i++;
-        }
-        if (i >= n)
-        {
-            break;
-        }
-        // read one word
-        int32_t start = i;
-        while (i < n && !isSpace(line[i]))
-        {
-            i++;
-        }
-
-        if (count >= maxTokens)
+        if (token_count == maxTokens)
         {
             return -1;
         }
-        if (count == 0)
+        if (token_count == 0)
         {
-            tokens[count].type = KEYWORD;
+            tokens[token_count].type = KEYWORD;
         }
-        else if (count == 1)
+        else if (token_count == 1)
         {
-            tokens[count].type = IDENTIFIER;
+            tokens[token_count].type = IDENTIFIER;
         }
         else
         {
-            tokens[count].type = PARAM;
+            tokens[token_count].type = PARAM;
         }
-        tokens[count].text = line.substr(start, i - start);
-        count++;
+        tokens[token_count].text = word;
+        token_count++;
     }
-    return count;
+    return token_count;
 }
 Snapshot* buildSnapshot(Stack<Frame>& callStack)
 {
     // build the snapshot based on the callStack given
-    // (callStack[0] in the snapshot is the top of the live stack)
-    Snapshot* s = new Snapshot;
-    s->stackDepth = callStack.snapshot_into(s->callStack, MAX_STACK_DEPTH);
-    return s;
+    Snapshot* new_snapshot = new Snapshot;
+    new_snapshot->stackDepth = callStack.snapshot_into(new_snapshot->callStack, MAX_STACK_DEPTH);
+    return new_snapshot;
 }
-
-
-bool isNumber(const string& word)       //integers greater than 9
-{
-    int32_t start = 0;
-    if (word.size() > 0 && word[0] == '-')
-    {
-        start = 1;
-    }
-    if (start >= (int32_t)word.size())
-    {
-        return false;
-    }
-    for (int32_t i = start; i < (int32_t)word.size(); i++)
-    {
-        if (word[i] < '0' || word[i] > '9')
-        {
-            return false;
-        }
-    }
-    return true;
-}
-
-Variable* findVariable(Frame& frame, const string& name)
+// search params first, then locals
+Variable* find_variable(Frame& frame, const string& name)
 {
     for (int32_t i = 0; i < frame.argc; i++)
     {
@@ -638,176 +495,227 @@ Variable* findVariable(Frame& frame, const string& name)
             return &frame.locals[i];
         }
     }
-    return NULL;
+    return nullptr;
 }
-
-bool getValue(Frame& frame, const string& word, int32_t& result)
+// string to int, false if not valid
+bool read_number(const string& word, int32_t& number)
 {
-    if (isNumber(word))
+    int32_t start = 0;
+    if (word[0] == '-')
     {
-        result = atoi(word.c_str());
-        return true;
+        start = 1;
     }
-    Variable* v = findVariable(frame, word);
-    if (v == NULL)
+    int32_t length = word.size();
+    if (start == length)
     {
         return false;
     }
-    result = v->value;
+
+    int64_t result = 0;
+    for (int32_t i = start; i < length; i++)
+    {
+        if (word[i] < '0' || word[i] > '9')
+        {
+            return false;
+        }
+        result = result * 10 + (word[i] - '0');
+        if (result > 2147483648LL)
+        {
+            return false;
+        }
+    }
+    if (start == 1)
+    {
+        result = -result;
+    }
+    if (result > 2147483647LL)
+    {
+        return false;
+    }
+    number = result;
     return true;
 }
-
-bool doSetOrMath(Frame& current, Token tokens[], int32_t n, const string& line)
+// word can be a number or a variable
+bool get_value(Frame& frame, const string& word, int32_t& value)
 {
-    string keyword = tokens[0].text;
-    string varName = tokens[1].text;
-
-    if (n < 3)
+    if (read_number(word, value))
     {
-        setError("missing value in: " + line);
-        return false;
-    }
-    int32_t number;
-    if (!getValue(current, tokens[2].text, number))
-    {
-        setError("unknown variable " + tokens[2].text + " in: " + line);
-        return false;
-    }
-    Variable* v = findVariable(current, varName);
-
-    if (keyword == "set")
-    {
-        if (v == NULL)
-        {
-            if (current.localCount >= MAX_VARS_PER_FRAME)
-            {
-                setError("too many variables in function " + current.func_name);
-                return false;
-            }
-            v = &current.locals[current.localCount];
-            v->name = varName;
-            current.localCount++;
-        }
-        v->value = number;
         return true;
     }
-
-    if (v == NULL)
+    Variable* variable = find_variable(frame, word);
+    if (variable == nullptr)
     {
-        setError("unknown variable " + varName + " in: " + line);
+        cout << "Error: " << word << " is not a variable or a valid number" << endl;
         return false;
     }
+    value = variable->value;
+    return true;
+}
+bool execute_set(Frame& frame, Token tokens[], int32_t token_count)
+{
+    if (token_count != 3)
+    {
+        cout << "Error: set needs a variable and a value" << endl;
+        return false;
+    }
+    string name = tokens[1].text;
+    int32_t number = 0;
+    if (read_number(name, number))
+    {
+        cout << "Error: a number can not be a variable name" << endl;
+        return false;
+    }
+    int32_t value = 0;
+    if (!get_value(frame, tokens[2].text, value))
+    {
+        return false;
+    }
+
+    Variable* variable = find_variable(frame, name);
+    // already exists, just change the value
+    if (variable != nullptr)
+    {
+        variable->value = value;
+        return true;
+    }
+    if (frame.localCount == MAX_VARS_PER_FRAME)
+    {
+        cout << "Error: too many variables in func " << frame.func_name << endl;
+        return false;
+    }
+    // make a new local variable
+    frame.locals[frame.localCount].name = name;
+    frame.locals[frame.localCount].value = value;
+    frame.localCount++;
+    return true;
+}
+bool execute_math(Frame& frame, Token tokens[], int32_t token_count)
+{
+    string keyword = tokens[0].text;
+    if (token_count != 3)
+    {
+        cout << "Error: " << keyword << " needs two operands" << endl;
+        return false;
+    }
+    Variable* variable = find_variable(frame, tokens[1].text);
+    if (variable == nullptr)
+    {
+        cout << "Error: variable " << tokens[1].text << " is not defined" << endl;
+        return false;
+    }
+    int32_t second_value = 0;
+    if (!get_value(frame, tokens[2].text, second_value))
+    {
+        return false;
+    }
+
+    // int64 to avoid overflow
+    int64_t result = variable->value;
     if (keyword == "add")
     {
-        v->value = v->value + number;
+        result = result + second_value;
     }
     else if (keyword == "sub")
     {
-        v->value = v->value - number;
+        result = result - second_value;
     }
     else if (keyword == "mul")
     {
-        v->value = v->value * number;
+        result = result * second_value;
     }
     else
     {
-        if (number == 0)
+        if (second_value == 0)
         {
-            setError("division by zero in: " + line);
+            cout << "Error: division by zero" << endl;
             return false;
         }
-        v->value = v->value / number;
+        result = result / second_value;
     }
+    variable->value = (int32_t)result;
     return true;
 }
-
-// handles: call   (makes a new frame for the function and pushes it)
-// callStart   = where this call line starts in resolve.bin
-// targetOffset = where the called function starts (patched in pass 0x1)
-bool doCall(FILE* f, Stack<Frame>& callStack, int64_t callPos[], Token tokens[], int32_t n,int64_t callStart, int64_t targetOffset)
+bool execute_call(FILE* resolve_file, int64_t call_offset, int64_t target_offset, Token tokens[], int32_t token_count, Stack<Frame>& call_stack)
 {
-    if (targetOffset == -1)                         //new frames where a frame starts where a call dunction starts
+    if (call_stack.depth() == MAX_STACK_DEPTH)
     {
-        setError("call was not resolved");
-        return false;
-    }
-    if (callStack.depth() >= MAX_STACK_DEPTH)
-    {
-        setError("stack overflow: too many nested calls");
+        cout << "Error: stack overflow" << endl;
         return false;
     }
 
-    int32_t argCount = n - 2;
-    int64_t returnPosition = ftell(f);
-    Frame& caller = callStack.peek();
-
-    fseek(f, (long)targetOffset, SEEK_SET);
-    string headerLine;
-    readResolveRecord(f, headerLine);
-    Token header[MAX_TOKENS];
-    int32_t headerCount = tokenizeLine(headerLine, header, MAX_TOKENS);
-    if (headerCount < 2)
+    string func_line;
+    Token func_tokens[MAX_TOKENS];
+    // jump to the func line
+    fseek(resolve_file, target_offset, SEEK_SET);
+    readResolveRecord(resolve_file, func_line);
+    int32_t func_token_count = tokenizeLine(func_line, func_tokens, MAX_TOKENS);
+    if (func_token_count == -1)
     {
-        setError("bad function line: " + headerLine);
+        cout << "Error: func " << tokens[1].text << " has more than " << MAX_VARS_PER_FRAME << " params" << endl;
         return false;
     }
-    if (headerCount - 2 != argCount)
+    if (func_token_count != token_count)
     {
-        setError("wrong number of arguments for function " + header[1].text);
+        cout << "Error: wrong number of arguments for func " << tokens[1].text << endl;
         return false;
     }
 
-    Frame callee;
-    callee.func_name = header[1].text;
-    callee.argc = argCount;
-    callee.returnLine = (int32_t)returnPosition;
-    callee.localCount = 0;
-    for (int32_t i = 0; i < argCount; i++)
+    Frame& caller_frame = call_stack.peek();
+    Frame new_frame = {};
+    new_frame.func_name = func_tokens[1].text;
+    new_frame.argc = token_count - 2;
+    // save the call line to return here
+    new_frame.returnLine = (int32_t)call_offset;
+    // copy caller values into params
+    for (int32_t i = 0; i < new_frame.argc; i++)
     {
-        int32_t value;
-        if (!getValue(caller, tokens[i + 2].text, value))
+        new_frame.argv[i].name = func_tokens[i + 2].text;
+        if (!get_value(caller_frame, tokens[i + 2].text, new_frame.argv[i].value))
         {
-            setError("unknown variable " + tokens[i + 2].text + " in call");
             return false;
         }
-        callee.argv[i].name = header[i + 2].text;
-        callee.argv[i].value = value;
     }
-
-    callPos[callStack.depth()] = callStart;
-    callStack.push(callee);
+    call_stack.push(new_frame);
     return true;
 }
-
-void doReturn(FILE* f, Stack<Frame>& callStack, int64_t callPos[])          //return 
+void execute_func_end(FILE* resolve_file, Stack<Frame>& call_stack)
 {
-    int32_t depth = callStack.depth();
-    Frame callee = callStack.pop();
-    Frame& caller = callStack.peek();
-
-    fseek(f, (long)callPos[depth - 1], SEEK_SET);
-    string callLine;
-    readResolveRecord(f, callLine);
-    Token callTokens[MAX_TOKENS];
-    tokenizeLine(callLine, callTokens, MAX_TOKENS);
-
-    for (int32_t i = 0; i < callee.argc; i++)
+    Frame finished_frame = call_stack.pop();
+    if (call_stack.isEmpty())
     {
-        string passed = callTokens[i + 2].text;
-        if (isNumber(passed))
-        {
-            continue;
-        }
-        Variable* v = findVariable(caller, passed);
-        if (v != NULL)
-        {
-            v->value = callee.argv[i].value;
-        }
+        return;
     }
 
-    fseek(f, (long)callee.returnLine, SEEK_SET);
-}
+    string call_line;
+    Token call_tokens[MAX_TOKENS];
+    // read call line again to get arg names
+    fseek(resolve_file, finished_frame.returnLine, SEEK_SET);
+    readResolveRecord(resolve_file, call_line);
+    tokenizeLine(call_line, call_tokens, MAX_TOKENS);
 
+    Frame& caller_frame = call_stack.peek();
+    Variable* caller_vars[MAX_VARS_PER_FRAME];
+    int32_t old_values[MAX_VARS_PER_FRAME];
+    for (int32_t i = 0; i < finished_frame.argc; i++)
+    {
+        caller_vars[i] = find_variable(caller_frame, call_tokens[i + 2].text);
+        if (caller_vars[i] != nullptr)
+        {
+            old_values[i] = caller_vars[i]->value;
+        }
+    }
+    // copy changed params back to caller
+    for (int32_t i = 0; i < finished_frame.argc; i++)
+    {
+        if (caller_vars[i] != nullptr)
+        {
+            if (finished_frame.argv[i].value != old_values[i])
+            {
+                caller_vars[i]->value = finished_frame.argv[i].value;
+            }
+        }
+    }
+}
 void executeProgram(const char* resolveBinPath, int64_t mainOffset, Timeline& timeline)
 {
     // initialize the call stack
@@ -816,113 +724,102 @@ void executeProgram(const char* resolveBinPath, int64_t mainOffset, Timeline& ti
 
     // implementation:
     // execute line by line, and according to the keyword perform action
-    //
-    // A snapshot is taken after every executed line (set, add, sub, mul, div, call, func_end).
-    // When main reaches its func_end the program is finished.
-    FILE* f;
-    fopen_s(&f, resolveBinPath, "rb");
-    if (f == NULL)
+    FILE* resolve_file = fopen(resolveBinPath, "rb");
+    if (resolve_file == nullptr)
     {
-        setError("cannot open resolve.bin");
+        cout << "Error: could not open " << resolveBinPath << endl;
         return;
     }
 
-    Stack<Frame> callStack;
-    int64_t callPos[MAX_STACK_DEPTH]; 
-    Token tokens[MAX_TOKENS];
     string line;
-    fseek(f, (long)mainOffset, SEEK_SET);
-    readResolveRecord(f, line);
-    int32_t n = tokenizeLine(line, tokens, MAX_TOKENS);
-    if (n < 2)
-    {
-        setError("bad main line");
-        fclose(f);
-        return;
-    }
-    Frame mainFrame;
-    mainFrame.func_name = tokens[1].text;
-    mainFrame.argc = n - 2;
-    for (int32_t i = 0; i < mainFrame.argc; i++)
-    {
-        mainFrame.argv[i].name = tokens[i + 2].text;
-        mainFrame.argv[i].value = 0;
-    }
-    mainFrame.returnLine = -1;
-    mainFrame.localCount = 0;
-    callStack.push(mainFrame);
-    callPos[0] = -1;
+    Token tokens[MAX_TOKENS];
+    fseek(resolve_file, mainOffset, SEEK_SET);
+    readResolveRecord(resolve_file, line);
 
-    int32_t steps = 0;
-    while (true)
+    Stack<Frame> call_stack;
+    Frame main_frame = {};
+    main_frame.func_name = "main";
+    main_frame.returnLine = -1;
+    call_stack.push(main_frame);
+    timeline.record(buildSnapshot(call_stack));
+
+    // run until main ends
+    while (!call_stack.isEmpty())
     {
-        int64_t lineStart = ftell(f);
-        int64_t offsetField = readResolveRecord(f, line);
-        if (offsetField == -1 && feof(f))
-        {
-            setError("program ended without func_end of main");
-            break;
-        }
-
-        n = tokenizeLine(line, tokens, MAX_TOKENS);
-        if (n < 1)
-        {
-            setError("bad line: " + line);
-            break;
-        }
-
+        int64_t line_offset = ftell(resolve_file);
+        int64_t offset_field = readResolveRecord(resolve_file, line);
+        int32_t token_count = tokenizeLine(line, tokens, MAX_TOKENS);
         string keyword = tokens[0].text;
-        bool ok = true;
-        bool finished = false;
+        bool success = true;
 
-        if (keyword == "set" || keyword == "add" || keyword == "sub" || keyword == "mul" || keyword == "div")
+        if (token_count == -1)
         {
-            ok = doSetOrMath(callStack.peek(), tokens, n, line);
+            cout << "Error: more than " << MAX_VARS_PER_FRAME << " params" << endl;
+            success = false;
+        }
+        else if (keyword == "set")
+        {
+            success = execute_set(call_stack.peek(), tokens, token_count);
+        }
+        else if (keyword == "add" || keyword == "sub" || keyword == "mul" || keyword == "div")
+        {
+            success = execute_math(call_stack.peek(), tokens, token_count);
         }
         else if (keyword == "call")
         {
-            ok = doCall(f, callStack, callPos, tokens, n, lineStart, offsetField);
+            success = execute_call(resolve_file, line_offset, offset_field, tokens, token_count, call_stack);
         }
         else if (keyword == "func_end")
         {
-            if (callStack.depth() == 1)
-            {
-                finished = true; // main func_end
-            }
-            else
-            {
-                doReturn(f, callStack, callPos);
-            }
+            execute_func_end(resolve_file, call_stack);
         }
         else
         {
-            setError("cannot run this line: " + line);
-            ok = false;
+            cout << "Error: unknown instruction " << keyword << endl;
+            success = false;
         }
 
-        if (!ok)
+        if (!success)
         {
-            break;
+            cout << "Execution stopped at: " << line << endl;
+            fclose(resolve_file);
+            return;
         }
-
-        timeline.record(buildSnapshot(callStack));  //snaps ni rukni chahiyai
-        steps++;
-
-        if (finished)
-        {
-            break;
-        }
-        if (steps >= MAX_STEPS)
-        {
-            setError("program runs for too many steps");
-            break;
-        }
+        // snapshot after each line
+        timeline.record(buildSnapshot(call_stack));
     }
-
-    fclose(f);
+    fclose(resolve_file);
 }
 
 // PASS 0x3: SERIALIZE TIMELINE
+// size first, then text
+void write_string(FILE* f, const string& text)
+{
+    int32_t string_size = text.size();
+    fwrite(&string_size, sizeof(int32_t), 1, f);
+    fwrite(text.c_str(), 1, string_size, f);
+}
+void write_variables(FILE* f, const Variable variables[], int32_t variable_count)
+{
+    fwrite(&variable_count, sizeof(int32_t), 1, f);
+    for (int32_t i = 0; i < variable_count; i++)
+    {
+        write_string(f, variables[i].name);
+        fwrite(&variables[i].value, sizeof(int32_t), 1, f);
+    }
+}
+void write_snapshot(FILE* f, const Snapshot& snapshot)
+{
+    fwrite(&snapshot.stackDepth, sizeof(int32_t), 1, f);
+    for (int32_t i = 0; i < snapshot.stackDepth; i++)
+    {
+        const Frame& frame = snapshot.callStack[i];
+        write_string(f, frame.func_name);
+        write_variables(f, frame.argv, frame.argc);
+        fwrite(&frame.returnLine, sizeof(int32_t), 1, f);
+        write_variables(f, frame.locals, frame.localCount);
+    }
+}
 void writeTdbg(Timeline& timeline, const char* tdbgPath)
 {
     // placeholder for header
@@ -930,72 +827,103 @@ void writeTdbg(Timeline& timeline, const char* tdbgPath)
     // placing each snapshot in the file while maintaining the index(starting point of each nth snapshot)
     // after timeline add the index array i the file
     // update the header
-
-
-
-
-
-
-
-
-
-
-
-
-    FILE* f;
-    fopen_s(&f, tdbgPath, "wb");
-    if (f == NULL)
+    FILE* tdbg_file = fopen(tdbgPath, "wb");
+    if (tdbg_file == nullptr)
     {
-        setError("cannot create session.tdbg");
+        cout << "Error: could not create " << tdbgPath << endl;
         return;
     }
 
-    TTDBHeader header;
-    header.magic[0] = 'T';
-    header.magic[1] = 'T';
-    header.magic[2] = 'D';
-    header.magic[3] = 'B';
-    header.version = 1;
-    header.stepCount = timeline.getStepCount();
-    header.indexOffset = 0;
-    writeHeader(f, header);
+    TTDBHeader header = { { 'T', 'T', 'D', 'B' }, 1, timeline.getStepCount(), 0 };
+    writeHeader(tdbg_file, header);
 
-    vector<int64_t> index;
-    TimelineNode* node = timeline.begin();
-    while (node != NULL)
+    int64_t* index_array = new int64_t[header.stepCount];
+    int32_t step = 0;
+    TimelineNode* current = timeline.begin();
+    while (current != nullptr)
     {
-        index.push_back(ftell(f));
-        writeSnapshot(f, *node->data);
-        node = node->next;
+        // where this snapshot starts in the file
+        index_array[step] = ftell(tdbg_file);
+        write_snapshot(tdbg_file, *current->data);
+        step++;
+        current = current->next;
     }
 
-    header.indexOffset = ftell(f);
-    for (int32_t i = 0; i < (int32_t)index.size(); i++)
-    {
-        fwrite(&index[i], sizeof(int64_t), 1, f);
-    }
+    header.indexOffset = ftell(tdbg_file);
+    fwrite(index_array, sizeof(int64_t), header.stepCount, tdbg_file);
+    delete[] index_array;
 
-    fseek(f, 0, SEEK_SET);
-    writeHeader(f, header);
-    fclose(f);
+    // indexOffset is known now, write header again
+    fseek(tdbg_file, 0, SEEK_SET);
+    writeHeader(tdbg_file, header);
+    fclose(tdbg_file);
 }
-
-// main section
-int32_t main()
+bool runAllPasses()
 {
-
     if (!validateProgram("source.bin"))
     {
-        // send an error response instead of a .tdbg file
-        return 1;
+        return false;
     }
 
     int64_t mainOffset = resolveProgram("source.bin", "resolve.bin");
+    if (mainOffset == -1)
+    {
+        return false;
+    }
 
     Timeline timeline;
     executeProgram("resolve.bin", mainOffset, timeline);
 
     writeTdbg(timeline, "session.tdbg");
+    return true;
+}
+void serveOneClient(int sock)
+{
+    string oops;
+    if (receiveMessage(sock, "source.bin", oops) != 0)
+    {
+        sendError(sock, "upload checksum mismatch");
+        return;
+    }
 
+    // catch the cout errors in a string
+    stringstream caught;
+    streambuf* screen = cout.rdbuf(caught.rdbuf());
+    bool ok = runAllPasses();
+    cout.rdbuf(screen);
+    cout << caught.str() << flush;
+
+    if (ok)
+    {
+        sendFile(sock, "session.tdbg");
+    }
+    else
+    {
+        // send an error response instead of a .tdbg file
+        caught >> oops; // skip the word "Error:"
+        getline(caught >> ws, oops);
+        sendError(sock, oops);
+    }
+}
+// main section
+int32_t main(int argc, char* argv[])
+{
+    int port = 5001;
+    if (argc == 2)
+    {
+        port = atoi(argv[1]);
+    }
+    int listen_sock = createListenSocket(port);
+    while (true)
+    {
+        int sock = accept(listen_sock, nullptr, nullptr);
+        if (sock == -1)
+        {
+            continue;
+        }
+        setTimeout(sock, SOCKET_TIMEOUT_SEC);
+        serveOneClient(sock);
+        closeNicely(sock);
+    }
     return 0;
 }
